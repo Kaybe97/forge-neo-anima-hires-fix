@@ -326,6 +326,23 @@ def _repair_seams(p, samples, image_conditioning, seeds, subseeds, config):
     return samples
 
 
+def _set_hires_shift(p):
+    """Set the Hires shift with both old and new Forge Neo model APIs.
+
+    ForgeDiffusionEngine.set_shift was changed from (shift, width, height)
+    to (shift). A few model-specific implementations still accept image
+    dimensions, so preserve them when supported.
+    """
+    setter = p.sd_model.set_shift
+    params = inspect.signature(setter).parameters
+    kwargs = {"shift": p.hr_distilled_cfg}
+    if "width" in params:
+        kwargs["width"] = p.hr_upscale_to_x
+    if "height" in params:
+        kwargs["height"] = p.hr_upscale_to_y
+    return setter(**kwargs)
+
+
 def replacement_sample_hr_pass(p, samples, decoded_samples,
                                seeds, subseeds, subseed_strength, prompts, config):
     """Full pixel/latent preprocessing + tiled Hires Fix + standard Forge decode."""
@@ -335,8 +352,7 @@ def replacement_sample_hr_pass(p, samples, decoded_samples,
     p.is_hr_pass = True
     try:
         devices.torch_gc()
-        p.sd_model.set_shift(shift=p.hr_distilled_cfg,
-                             width=p.hr_upscale_to_x, height=p.hr_upscale_to_y)
+        _set_hires_shift(p)
         if p.sd_model.use_distilled_cfg_scale:
             p.extra_generation_params["Hires Distilled CFG Scale"] = p.hr_distilled_cfg
         if p.sd_model.use_shift:
@@ -353,7 +369,7 @@ def replacement_sample_hr_pass(p, samples, decoded_samples,
         p.extra_generation_params["Hires CFG Scale"] = p.hr_cfg
         p.extra_generation_params["Hires prompt"] = p.get_hr_prompt
         p.extra_generation_params["Hires negative prompt"] = p.get_hr_negative_prompt
-        p.extra_generation_params["Anima Hires Fix"] = "v0.2.0"
+        p.extra_generation_params["Anima Hires Fix"] = "v0.2.1"
         p.extra_generation_params["Anima Hires Fix Mode"] = config.mode
 
         target_w, target_h = int(p.hr_upscale_to_x), int(p.hr_upscale_to_y)
