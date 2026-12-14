@@ -4,7 +4,7 @@ An extension for **Forge Neo** that improves Hires Fix with Anima by processing 
 
 ## Installation
 
-1. Remove older copies of this extension from `<Forge Neo>/extensions/` before installing; older releases used a different folder name.
+1. Remove older copies of this extension from `<Forge Neo>/extensions/` before installing; older releases may have used a different folder name.
 2. Clone this repository into `<Forge Neo>/extensions/` using the URL under **Code**, or extract a repository ZIP so that `extensions/forge-neo-anima-hires-fix/scripts/` exists.
 3. Restart Forge Neo.
 
