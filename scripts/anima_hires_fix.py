@@ -18,29 +18,29 @@ class Script(scripts.Script):
 
     def ui(self, is_img2img):
         with gr.Accordion("Anima Hires Fix", open=False):
-            enable = gr.Checkbox(label="Enable second-pass replacement", value=False)
+            enable = gr.Checkbox(label="Enable second-pass replacement", value=False, elem_id=self.elem_id("enable"))
             selection = gr.Dropdown(label="Which checkpoint?",
                                     choices=["Auto (Anima filename)", "Force (current model)"],
-                                    value="Auto (Anima filename)")
+                                    value="Auto (Anima filename)", elem_id=self.elem_id("selection"))
             mode = gr.Dropdown(
                 label="Second-pass sampling mode",
                 choices=["Synchronized (Mixture of Diffusers)",
                          "Synchronized (MultiDiffusion)",
                          "Independent tiles"],
-                value="Synchronized (Mixture of Diffusers)",
+                value="Synchronized (Mixture of Diffusers)", elem_id=self.elem_id("mode"),
             )
             gr.Markdown("**Synchronized:** tiles are combined throughout sampling. **Independent:** each tile is sampled separately, then blended into the final image.")
             core = gr.Slider(label="Tile core (latent px; 96 = 768 image px)",
-                             minimum=48, maximum=128, step=8, value=96)
+                             minimum=48, maximum=128, step=8, value=96, elem_id=self.elem_id("core"))
             pad = gr.Slider(label="Context padding per side (latent px; 32 = 256 image px)",
-                            minimum=0, maximum=48, step=8, value=32)
-            shared_noise = gr.Checkbox(label="Independent mode: share the initial noise across overlapping tiles", value=False)
-            seams = gr.Checkbox(label="Independent mode: repair tile seams (slower)", value=False)
+                            minimum=0, maximum=48, step=8, value=32, elem_id=self.elem_id("pad"))
+            shared_noise = gr.Checkbox(label="Independent mode: share the initial noise across overlapping tiles", value=False, elem_id=self.elem_id("shared_noise"))
+            seams = gr.Checkbox(label="Independent mode: repair tile seams (slower)", value=False, elem_id=self.elem_id("seams"))
             half = gr.Slider(label="Seam half-width (latent px)",
-                             minimum=4, maximum=32, step=4, value=12)
+                             minimum=4, maximum=32, step=4, value=12, elem_id=self.elem_id("half"))
             strength = gr.Slider(label="Seam denoise multiplier", value=0.5,
-                                 minimum=0.1, maximum=1.0, step=0.05)
-            dynamic = gr.Checkbox(label="Additional decoded-pixel min/max stretch (normally leave off)",
+                                 minimum=0.1, maximum=1.0, step=0.05, elem_id=self.elem_id("strength"))
+            dynamic = gr.Checkbox(label="Additional decoded-pixel min/max stretch (normally leave off)", elem_id=self.elem_id("dynamic"),
                                   value=False)
         return [enable, selection, mode, core, pad, shared_noise,
                 seams, half, strength, dynamic]
