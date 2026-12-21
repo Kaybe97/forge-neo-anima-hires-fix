@@ -4,6 +4,11 @@ import math
 import torch
 import torch.nn.functional as F
 
+ANIMA_CORRELATION_MULTIPLIER_DEFAULT = 0.3
+ANIMA_SCALE_MULTIPLIER_DEFAULT = 0.5
+ANIMA_CORRELATION_MULTIPLIER_KEY = "anima_hires_fix_anima_correlation_multiplier"
+ANIMA_SCALE_MULTIPLIER_KEY = "anima_hires_fix_anima_scale_multiplier"
+
 MODES = ('Standard', 'Locally normalized', 'Image-correlated', 'Distribution-matched', 'Structural guidance')
 CORRELATED_MODES = ('Image-correlated', 'Distribution-matched', 'Locally normalized')
 NEW_MODES = ('Distribution-matched', 'Locally normalized', 'Structural guidance')

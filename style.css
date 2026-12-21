@@ -9,3 +9,35 @@
     color: var(--body-text-color, inherit) !important;
     font-weight: 700;
 }
+
+/* Use the native Number help text as an inline default. If Gradio changes
+   its Number markup, the help text remains visible in its native position. */
+:is(#setting_anima_hires_fix_anima_correlation_multiplier,
+    #setting_anima_hires_fix_anima_scale_multiplier) label:has(> input[type="number"]) {
+    display: grid !important;
+    grid-template-columns: minmax(0, 8rem) max-content minmax(0, 1fr);
+    column-gap: var(--spacing-lg, 12px);
+    align-items: center;
+}
+:is(#setting_anima_hires_fix_anima_correlation_multiplier,
+    #setting_anima_hires_fix_anima_scale_multiplier) label:has(> input[type="number"]) > span {
+    grid-column: 1 / -1;
+    grid-row: 1;
+    margin-bottom: var(--spacing-sm, 6px);
+}
+:is(#setting_anima_hires_fix_anima_correlation_multiplier,
+    #setting_anima_hires_fix_anima_scale_multiplier) label > input[type="number"] {
+    grid-column: 1;
+    grid-row: 2;
+    min-width: 0;
+    width: 100% !important;
+    max-width: 8rem !important;
+    box-sizing: border-box;
+}
+:is(#setting_anima_hires_fix_anima_correlation_multiplier,
+    #setting_anima_hires_fix_anima_scale_multiplier) label:has(> input[type="number"]) > div {
+    grid-column: 2;
+    grid-row: 2;
+    margin-bottom: 0;
+    white-space: nowrap;
+}

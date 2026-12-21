@@ -1,6 +1,6 @@
 # Anima Hires Fix
 
-An extension for **Forge Neo** that replaces the Hires Fix second pass with overlapping tiled sampling to reduce high-resolution image breakdown and visible tile seams. It uses the normal txt2img Hires Fix controls and does not modify Forge Neo's core files.
+An extension for **Forge Neo** that replaces the Hires Fix second pass with overlapping tiled sampling to reduce high-resolution image breakdown and visible tile seams. It uses the normal txt2img Hires Fix controls and does not modify Forge Neo's core files. While primarily intended for Anima models, it has benefits for SDXL/Illustrious/NoobAI models too.
 
 ## Installation
 
@@ -38,6 +38,7 @@ Modifies the initial noise across the full enlarged latent, without additional m
 | Structural guidance | Redistributes noise magnitude based on local latent gradients, with less noise in relatively flat areas. |
 
 - **Image correlation / structural strength:** Controls the amount of guidance. Higher values can produce color shifts or halos.
+   - Anima is significantly more sensitive to stregnth compared to SDXL models, so a multiplier applies when the Anima preset is selected to keep the settings mostly in line - the muliplier can be modifed under **Settings → Anima Hires Fix**.
 - **Gaussian scale:** Controls the locality of Locally normalized and Structural guidance.
 - **Preserve initial noise RMS:** Retains the original per-channel noise RMS. Distribution-matched always preserves the original noise distribution.
 - **Compensate correlation at high starting sigma (experimental):** Reduces the strength of correlated guidance at high actual starting noise levels. Applies only to supported flow/const predictors and deterministic schedules; otherwise compensation is skipped.

@@ -6,9 +6,10 @@ Forge Neo's core files are not changed.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import wraps
 import inspect
+import math
 
 import numpy as np
 import torch
@@ -17,7 +18,9 @@ from PIL import Image
 from modules import devices, extra_networks, images, processing, rng, sd_samplers, shared
 from modules.sd_models import apply_token_merging
 from modules.sd_samplers_common import approximation_indexes, decode_first_stage, images_tensor_to_samples
-from .noise import CORRELATED_MODES, compensated_correlation, guide_noise
+from .noise import (CORRELATED_MODES, compensated_correlation, guide_noise,
+    ANIMA_CORRELATION_MULTIPLIER_DEFAULT, ANIMA_SCALE_MULTIPLIER_DEFAULT,
+    ANIMA_CORRELATION_MULTIPLIER_KEY, ANIMA_SCALE_MULTIPLIER_KEY)
 from .regional import RegionalWrapper, prepare_conditioning, tile_plan, configure_adaptive_weights
 
 _TAG = "[Anima Hires Fix]"
@@ -75,7 +78,39 @@ def _effective_correlation(p, config):
     return effective
 
 
+def _preset_noise_config(p, config):
+    """Apply settings once to the requested values, not to the saved preset."""
+    preset = getattr(shared.opts, "forge_preset", None)
+    if config.noise_mode == "Standard" or not isinstance(preset, str) or preset.casefold() != "anima":
+        return config
+
+    if not (0 <= config.noise_correlation <= 1 and 0.5 <= config.noise_scale <= 8):
+        raise ValueError("Noise guidance parameters out of range")
+    correlation_multiplier = float(getattr(shared.opts, ANIMA_CORRELATION_MULTIPLIER_KEY,
+                                          ANIMA_CORRELATION_MULTIPLIER_DEFAULT))
+    scale_multiplier = float(getattr(shared.opts, ANIMA_SCALE_MULTIPLIER_KEY,
+                                    ANIMA_SCALE_MULTIPLIER_DEFAULT))
+    if not (math.isfinite(correlation_multiplier) and 0 <= correlation_multiplier <= 2
+            and math.isfinite(scale_multiplier) and 0.05 <= scale_multiplier <= 2):
+        raise ValueError("Invalid Anima preset noise multipliers; check Settings → Anima Hires Fix")
+
+    # Respect the underlying algorithms' supported parameter ranges. In
+    # particular, a small Gaussian multiplier must not produce zero sigma.
+    correlation = min(1.0, config.noise_correlation * correlation_multiplier)
+    scale = max(0.5, min(8.0, config.noise_scale * scale_multiplier))
+    p.extra_generation_params.update({
+        "Anima Noise Correlation Multiplier": correlation_multiplier,
+        "Anima Noise Gaussian Scale Multiplier": scale_multiplier,
+        "Anima Noise Effective Correlation": correlation,
+        "Anima Noise Effective Scale": scale,
+    })
+    say(f"Anima preset noise: correlation {config.noise_correlation:g} × {correlation_multiplier:g} -> {correlation:g}; "
+        f"Gaussian scale {config.noise_scale:g} × {scale_multiplier:g} -> {scale:g}")
+    return replace(config, noise_correlation=correlation, noise_scale=scale)
+
+
 def _guided(p, noise, latent, config):
+    config = _preset_noise_config(p, config)
     return guide_noise(noise, latent, config.noise_mode, _effective_correlation(p, config),
                        config.noise_suppression, config.noise_scale, config.noise_normalize)
 
@@ -282,7 +317,7 @@ def replacement_sample_hr_pass(p, samples, decoded_samples,
         p.extra_generation_params["Hires CFG Scale"] = p.hr_cfg
         p.extra_generation_params["Hires prompt"] = p.get_hr_prompt
         p.extra_generation_params["Hires negative prompt"] = p.get_hr_negative_prompt
-        p.extra_generation_params["Anima Hires Fix"] = "v0.3.0"
+        p.extra_generation_params["Anima Hires Fix"] = "v0.3.3"
         p.extra_generation_params["Anima Hires Fix Mode"] = config.mode
 
         if config.noise_mode != "Standard":

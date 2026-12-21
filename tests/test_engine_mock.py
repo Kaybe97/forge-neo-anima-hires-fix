@@ -182,7 +182,7 @@ def test_pixel_second_pass_mock(monkeypatch):
     assert p.scripts.before == 1 and p.scripts.sampling == 1
     assert p.sd_model.forge_objects.unet is unet
     assert not p.is_hr_pass and p.sampler is None
-    assert p.extra_generation_params["Anima Hires Fix"] == "v0.3.0"
+    assert p.extra_generation_params["Anima Hires Fix"] == "v0.3.3"
     assert p.rng.shape == (2, 6, 6)
     assert torch.equal(recorded_noise[-1], p.rng.next())
     assert not hasattr(engine, "tiled_second_pass")
@@ -252,6 +252,58 @@ def test_pixel_second_pass_mock(monkeypatch):
             assert torch.equal(recorded_noise[-1], expected)
             assert seen == [("apply", method, 1280, 1280, 512, 1), ("sample", tuple(source.shape))]
             assert p.sd_model.forge_objects.unet is unet
+
+    # Verify actual sampler noise, not just adjusted UI values. The same
+    # full-frame seed is used regardless of the UI preset.
+    opts = fake["shared"].opts
+    config = engine.Options(noise_mode="Locally normalized")
+    original_meta = p.extra_generation_params
+    p.extra_generation_params = {}
+    baseline = p.rng.next()
+    ordinary = engine.guide_noise(baseline, source, "Locally normalized", .15, scale=2)
+    for preset in ("SDXL", "Illustrious", "My Anima", None):
+        opts.forge_preset = preset
+        assert torch.equal(engine._guided(p, baseline, source, config), ordinary)
+        assert "Anima Noise Correlation Multiplier" not in p.extra_generation_params
+    opts.forge_preset = "Anima"
+    expected = engine.guide_noise(baseline, source, "Locally normalized", .045, scale=1)
+    assert torch.equal(engine._guided(p, baseline, source, config), expected)
+    assert p.extra_generation_params["Anima Noise Effective Correlation"] == pytest.approx(.045)
+    assert p.extra_generation_params["Anima Noise Effective Scale"] == 1
+    assert config.noise_correlation == .15 and config.noise_scale == 2
+
+    for mode in ("Locally normalized", "Image-correlated", "Distribution-matched", "Structural guidance"):
+        cfg = engine.Options(noise_mode=mode)
+        assert torch.equal(engine._guided(p, baseline, source, cfg),
+                           engine.guide_noise(baseline, source, mode, .045, scale=1))
+
+    cfg = engine.Options(noise_mode="Locally normalized", noise_compensate=True)
+    expected = engine.guide_noise(baseline, source, "Locally normalized", .03, scale=1)
+    torch.testing.assert_close(engine._guided(p, baseline, source, cfg), expected)
+    assert p.extra_generation_params["Anima Noise Effective Correlation"] == pytest.approx(.03)
+
+    setattr(opts, engine.ANIMA_CORRELATION_MULTIPLIER_KEY, 1.0)
+    setattr(opts, engine.ANIMA_SCALE_MULTIPLIER_KEY, 1.0)
+    assert torch.equal(engine._guided(p, baseline, source, config), ordinary)
+    setattr(opts, engine.ANIMA_CORRELATION_MULTIPLIER_KEY, 2.0)
+    setattr(opts, engine.ANIMA_SCALE_MULTIPLIER_KEY, .05)
+    bounded = engine._preset_noise_config(p, engine.Options(
+        noise_mode="Locally normalized", noise_correlation=.8, noise_scale=.5))
+    assert (bounded.noise_correlation, bounded.noise_scale) == (1, .5)
+    setattr(opts, engine.ANIMA_CORRELATION_MULTIPLIER_KEY, 0.0)
+    assert engine._guided(p, baseline, source, config) is baseline
+    setattr(opts, engine.ANIMA_SCALE_MULTIPLIER_KEY, float("nan"))
+    p.extra_generation_params = {}
+    assert engine._guided(p, baseline, source, engine.Options()) is baseline
+    assert not p.extra_generation_params
+    with pytest.raises(ValueError, match="Invalid Anima preset noise multipliers"):
+        engine._guided(p, baseline, source, config)
+    opts.forge_preset = "SDXL"
+    assert torch.equal(engine._guided(p, baseline, source, config), ordinary)
+    delattr(opts, engine.ANIMA_CORRELATION_MULTIPLIER_KEY)
+    delattr(opts, engine.ANIMA_SCALE_MULTIPLIER_KEY)
+    del opts.forge_preset
+    p.extra_generation_params = original_meta
 
     # Failure cleanup leaves no active model patch or Hires flags behind.
     p._raise_on_synced = True

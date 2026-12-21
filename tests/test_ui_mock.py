@@ -36,6 +36,8 @@ def test_ui_preserves_prior_positions(monkeypatch):
         return types.SimpleNamespace(**kw, change=lambda *a, **kw: changes.append((a,kw)))
     for name in ('Slider', 'Dropdown', 'Checkbox', 'Textbox', 'Number', 'Image'):
         setattr(gr, name, component)
+    # Distinguish the two widget types for the settings registration test.
+    gr.Number = lambda _component=component, **kw: _component(**kw)
     clicks = []
     def button(*a, **kw):
         record_component(kw)
@@ -92,6 +94,21 @@ def test_ui_preserves_prior_positions(monkeypatch):
         assert 'No image selected' in warning
     callbacks[0]()
     assert settings['anima_hires_fix_preview_inset'][0][0] is True
+    assert settings['anima_hires_fix_anima_correlation_multiplier'][0][0] == 0.3
+    assert settings['anima_hires_fix_anima_scale_multiplier'][0][0] == 0.5
+    assert settings['anima_hires_fix_anima_correlation_multiplier'][0][3]['step'] == .01
+    assert settings['anima_hires_fix_anima_scale_multiplier'][0][3]['step'] == .01
+    for key, default in (('anima_hires_fix_anima_correlation_multiplier', 0.3),
+                         ('anima_hires_fix_anima_scale_multiplier', 0.5)):
+        args, _ = settings[key]
+        assert args[2] is gr.Number and args[2] is not gr.Slider
+        assert args[3]['info'] == f'Default: {default:g}'
+        assert args[3]['maximum'] == 2.0
+    assert settings['anima_hires_fix_anima_correlation_multiplier'][0][3]['minimum'] == 0.0
+    assert settings['anima_hires_fix_anima_scale_multiplier'][0][3]['minimum'] == 0.05
+    assert controls[11].step == .01 and controls[11].value == .15
+    assert controls[13].step == .25 and controls[13].value == 2
+
     assert controls[2].choices == list(engine.SYNC_MODES)
     assert all(controls[i].visible is False for i in (5,6,7,8))
     for name in engine.SYNC_MODES:
@@ -104,6 +121,11 @@ def test_ui_preserves_prior_positions(monkeypatch):
     assert 'font-size: 0.875rem' in css and '--body-text-color-subdued' in css
     assert 'font-size: var(--body-text-size, 1rem)' in css
     assert 'color: var(--body-text-color, inherit)' in css and 'font-weight: 700' in css
+    for key in ('anima_hires_fix_anima_correlation_multiplier', 'anima_hires_fix_anima_scale_multiplier'):
+        assert f'#setting_{key}' in css
+    assert 'grid-column: 2;' in css and 'grid-row: 2;' in css
+    assert 'grid-template-columns: minmax(0, 8rem) max-content minmax(0, 1fr);' in css
+    assert 'max-width: 8rem !important;' in css
     assert len(component_ids) == len(set(component_ids))
     assert set(component_ids) == {c.elem_id for c in controls} | {'test_' + suffix for suffix in (
         'accordion','mode_help','noise_accordion','noise_intro','noise_help',

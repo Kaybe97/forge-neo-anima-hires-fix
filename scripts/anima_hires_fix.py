@@ -3,7 +3,9 @@
 import gradio as gr
 from modules import scripts, script_callbacks, shared
 from anima_hires_fix.engine import Options, SYNC_MODES, install_patch, say
-from anima_hires_fix.noise import MODES, REMOVED_MODES, NOISE_DESCRIPTIONS
+from anima_hires_fix.noise import (MODES, REMOVED_MODES, NOISE_DESCRIPTIONS,
+    ANIMA_CORRELATION_MULTIPLIER_DEFAULT, ANIMA_SCALE_MULTIPLIER_DEFAULT,
+    ANIMA_CORRELATION_MULTIPLIER_KEY, ANIMA_SCALE_MULTIPLIER_KEY)
 from anima_hires_fix.regional import preview_map, predict_resolution, resolve_preview_prompt
 
 install_patch()
@@ -12,6 +14,16 @@ install_patch()
 def register_settings():
     shared.opts.add_option("anima_hires_fix_preview_inset", shared.OptionInfo(
         True, "Progressive tile outline inset in preview",
+        section=("anima_hires_fix", "Anima Hires Fix")))
+    shared.opts.add_option(ANIMA_CORRELATION_MULTIPLIER_KEY, shared.OptionInfo(
+        ANIMA_CORRELATION_MULTIPLIER_DEFAULT, "Anima preset: image correlation / structural strength multiplier",
+        gr.Number, {"minimum": 0.0, "maximum": 2.0, "step": 0.01,
+                    "info": f"Default: {ANIMA_CORRELATION_MULTIPLIER_DEFAULT:g}"},
+        section=("anima_hires_fix", "Anima Hires Fix")))
+    shared.opts.add_option(ANIMA_SCALE_MULTIPLIER_KEY, shared.OptionInfo(
+        ANIMA_SCALE_MULTIPLIER_DEFAULT, "Anima preset: Gaussian scale multiplier",
+        gr.Number, {"minimum": 0.05, "maximum": 2.0, "step": 0.01,
+                    "info": f"Default: {ANIMA_SCALE_MULTIPLIER_DEFAULT:g}"},
         section=("anima_hires_fix", "Anima Hires Fix")))
 
 
@@ -144,13 +156,13 @@ class Script(scripts.Script):
             dynamic = gr.Checkbox(label="Additional decoded-pixel min/max stretch (normally leave off)", elem_id=self.elem_id("dynamic"),
                                   value=False)
             with gr.Accordion("Alternative Noise Guidance", open=False, elem_id=self.elem_id("noise_accordion")):
-                gr.Markdown("Shapes the initial full-image noise only.", elem_id=self.elem_id("noise_intro"))
+                gr.Markdown("Shapes the initial full-image noise only. The Anima UI preset applies configurable strength and Gaussian scale multipliers (Settings → Anima Hires Fix).", elem_id=self.elem_id("noise_intro"))
                 noise_mode = gr.Dropdown(label="Noise mode", choices=[("Locally normalized (Recommended)" if n == "Locally normalized" else n,n) for n in MODES], value="Standard", elem_id=self.elem_id("noise_mode"))
                 noise_help = gr.Markdown(noise_description("Standard"), elem_classes=[DESCRIPTION_CLASS], elem_id=self.elem_id("noise_help"))
                 noise_mode.change(noise_description, [noise_mode], [noise_help], show_progress=False)
-                correlation = gr.Slider(label="Image correlation / structural strength", minimum=0, maximum=1, step=0.01, value=0.05, elem_id=self.elem_id("noise_correlation"))
+                correlation = gr.Slider(label="Image correlation / structural strength", minimum=0, maximum=1, step=0.01, value=0.15, elem_id=self.elem_id("noise_correlation"))
                 suppression = gr.Number(value=0.5, visible=False, elem_id=self.elem_id("noise_suppression"))  # legacy argument only
-                scale = gr.Slider(label="Gaussian scale (latent px)", minimum=0.5, maximum=8, step=0.5, value=2, elem_id=self.elem_id("noise_scale"))
+                scale = gr.Slider(label="Gaussian scale (latent px)", minimum=0.5, maximum=8, step=0.25, value=2, elem_id=self.elem_id("noise_scale"))
                 normalize = gr.Checkbox(label="Preserve initial noise RMS", value=True, elem_id=self.elem_id("noise_normalize"))
                 compensate = gr.Checkbox(label="Compensate correlation at high starting sigma (experimental)", value=False, elem_id=self.elem_id("noise_compensate"))
             with gr.Accordion("Tile Region Prompting", open=False, elem_id=self.elem_id("region_accordion")):
