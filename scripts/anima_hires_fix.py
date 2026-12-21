@@ -148,7 +148,7 @@ class Script(scripts.Script):
                 noise_mode = gr.Dropdown(label="Noise mode", choices=[("Locally normalized (Recommended)" if n == "Locally normalized" else n,n) for n in MODES], value="Standard", elem_id=self.elem_id("noise_mode"))
                 noise_help = gr.Markdown(noise_description("Standard"), elem_classes=[DESCRIPTION_CLASS], elem_id=self.elem_id("noise_help"))
                 noise_mode.change(noise_description, [noise_mode], [noise_help], show_progress=False)
-                correlation = gr.Slider(label="Image correlation / structural strength", minimum=0, maximum=1, step=0.05, value=0.15, elem_id=self.elem_id("noise_correlation"))
+                correlation = gr.Slider(label="Image correlation / structural strength", minimum=0, maximum=1, step=0.01, value=0.05, elem_id=self.elem_id("noise_correlation"))
                 suppression = gr.Number(value=0.5, visible=False, elem_id=self.elem_id("noise_suppression"))  # legacy argument only
                 scale = gr.Slider(label="Gaussian scale (latent px)", minimum=0.5, maximum=8, step=0.5, value=2, elem_id=self.elem_id("noise_scale"))
                 normalize = gr.Checkbox(label="Preserve initial noise RMS", value=True, elem_id=self.elem_id("noise_normalize"))
