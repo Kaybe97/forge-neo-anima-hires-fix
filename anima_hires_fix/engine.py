@@ -9,7 +9,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import wraps
 import inspect
-import logging
 
 import numpy as np
 import torch
@@ -18,13 +17,11 @@ from PIL import Image
 from modules import devices, extra_networks, images, processing, rng, sd_samplers, shared
 from modules.sd_models import apply_token_merging
 from modules.sd_samplers_common import approximation_indexes, decode_first_stage, images_tensor_to_samples
-from .tiling import (
-    accumulate, crop_conditioning, grid_regions, region_weight,
-    seam_blend_weights, seam_regions, slice_roi,
-)
+from .noise import CORRELATED_MODES, compensated_correlation, guide_noise
+from .regional import RegionalWrapper, prepare_conditioning, tile_plan, configure_adaptive_weights
 
-LOG = logging.getLogger("anima_hires_fix")
 _TAG = "[Anima Hires Fix]"
+SYNC_MODES = ("Synchronized (Mixture of Diffusers)", "Synchronized (MultiDiffusion)")
 
 
 @dataclass(frozen=True)
@@ -33,36 +30,64 @@ class Options:
     selection: str = "Auto (Anima filename)"
     tile_core: int = 96
     tile_pad: int = 32
-    repair_seams: bool = False
-    seam_half: int = 12
-    repair_strength: float = 0.5
     dynamic_normalize: bool = False
     mode: str = "Synchronized (Mixture of Diffusers)"
-    shared_initial_noise: bool = False
+    noise_mode: str = "Standard"
+    noise_correlation: float = 0.15
+    noise_suppression: float = 0.5
+    noise_scale: float = 2.0
+    noise_normalize: bool = True
+    noise_compensate: bool = False
+    region_enabled: bool = False
+    region_blacklist: str = ""
+    adaptive_tiling: bool = False
+
+
+def _effective_correlation(p, config):
+    correlation = config.noise_correlation
+    if not config.noise_compensate or config.noise_mode not in CORRELATED_MODES or correlation == 0:
+        return correlation
+    # Forge Neo 2.34 KDiffusionSampler.sample_img2img uses precisely this
+    # schedule slice and passes its first sigma to predictor.noise_scaling.
+    # Preview deterministic schedules only; never invoke a custom override
+    # twice or guess sigma from the nominal denoising strength.
+    try:
+        from modules.sd_samplers_common import setup_img2img_steps
+        predictor = p.sampler.model_wrap.predictor
+        if getattr(predictor, "prediction_type", None) != "const":
+            raise ValueError("requires a flow/const predictor")
+        if getattr(p, "sampler_noise_scheduler_override", None):
+            raise ValueError("custom scheduler override")
+        if getattr(shared.opts, "img2img_extra_noise", 0):
+            raise ValueError("Forge extra noise is enabled")
+        steps, t_enc = setup_img2img_steps(p, p.hr_second_pass_steps or p.steps)
+        sigmas = p.sampler.get_sigmas(p, steps)
+        sigma = float(sigmas[steps - t_enc - 1:].flatten()[0].item())
+        effective = compensated_correlation(correlation, sigma)
+    except (AttributeError, ImportError, TypeError, ValueError, IndexError, RuntimeError) as exc:
+        say(f"Noise compensation skipped: {exc}")
+        p.extra_generation_params["Anima Noise Compensation Status"] = "Skipped"
+        return correlation
+    p.extra_generation_params["Anima Noise Start Sigma"] = sigma
+    p.extra_generation_params["Anima Noise Effective Correlation"] = effective
+    p.extra_generation_params["Anima Noise Compensation Status"] = "Applied"
+    say(f"Noise compensation: start sigma={sigma:.4f}, correlation={correlation:.4f} -> {effective:.4f}")
+    return effective
+
+
+def _guided(p, noise, latent, config):
+    return guide_noise(noise, latent, config.noise_mode, _effective_correlation(p, config),
+                       config.noise_suppression, config.noise_scale, config.noise_normalize)
 
 
 def say(message):
     print(f"{_TAG} {message}", flush=True)
 
 
-def _is_anima(p):
-    # Hires can load a different checkpoint. Prefer the model actually in use;
-    # avoid automatically tiling a non-Anima Hires checkpoint just because the
-    # first-pass model was Anima.
-    info = getattr(getattr(p, "sd_model", None), "sd_checkpoint_info", None)
-    loaded_names = (getattr(info, "filename", ""), getattr(info, "name", ""))
-    present = [str(x) for x in loaded_names if x]
-    if present:
-        return any("anima" in name.lower() for name in present)
-    hr_name = getattr(p, "hr_checkpoint_name", None)
-    if hr_name and hr_name != "Use same checkpoint":
-        return "anima" in str(hr_name).lower()
-    return "anima" in str(getattr(p, "sd_model_name", "")).lower()
-
-
 def _should_apply(p, opts):
-    return bool(opts and opts.enabled and getattr(p, "enable_hr", False)
-                and (opts.selection == "Force (current model)" or _is_anima(p)))
+    # Explicit opt-in applies to the currently selected checkpoint.
+    # Keep the deprecated selection field only for old positional callers.
+    return bool(opts and opts.enabled and getattr(p, "enable_hr", False))
 
 
 def _normalize_decoded(decoded, dynamic=False):
@@ -103,122 +128,6 @@ def _check_interrupt():
     return shared.state.interrupted or shared.state.skipped
 
 
-def _sample_region(p, region_latent, image_cond, seeds, subseeds, sequence_id, *,
-                   denoising=None, initial_noise=None):
-    """Sample a tile with valid N-sample noise. Propagate failures; don't hide bad tiles."""
-    # Deliberately don't use seed_resize_from on partial tiles: it assumes an
-    # NCHW/full-image field and can produce malformed NCTHW noise.
-    offset = (int(sequence_id) * 0x9E3779B1) & 0xFFFFFFFF
-    tile_seeds = [(int(seed) + offset) & 0xFFFFFFFF for seed in seeds]
-    tile_subseeds = ([(int(seed) + offset) & 0xFFFFFFFF for seed in subseeds]
-                     if subseeds is not None else None)
-    tile_rng = rng.ImageRNG(region_latent.shape[1:], tile_seeds,
-                            subseeds=tile_subseeds,
-                            subseed_strength=p.subseed_strength)
-    # Forge Neo's K-diffusion Sampler.initialize() replaces the module-level
-    # torch object with TorchHijack(p), which captures p.rng at initialization.
-    # Some samplers (e.g. ER SDE, Euler ancestral) ask torch.randn_like(x) for
-    # *additional* noise during sampling.  Leaving p.rng at full-image size
-    # produces an oversized tensor even though the initial `noise` is tiled.
-    # Bind the tile RNG before the sampler AND before extension sampling hooks;
-    # restore the original RNG even when the sampler raises or is interrupted.
-    original_rng = getattr(p, "rng", None)
-    original_denoise = p.denoising_strength
-    p.rng = tile_rng
-    try:
-        noise = (tile_rng.next() if initial_noise is None
-                 else initial_noise.to(device=region_latent.device, dtype=region_latent.dtype))
-        if tuple(noise.shape) != tuple(region_latent.shape):
-            raise RuntimeError(
-                f"Tile noise shape {tuple(noise.shape)} != {tuple(region_latent.shape)}"
-            )
-
-        if p.scripts is not None:
-            p.scripts.process_before_every_sampling(
-                p=p, x=region_latent, noise=noise, c=p.hr_c, uc=p.hr_uc
-            )
-        if p.modified_noise is not None:
-            noise = p.modified_noise
-            p.modified_noise = None
-            if tuple(noise.shape) != tuple(region_latent.shape):
-                raise ValueError("Another extension supplied modified_noise with wrong tile shape")
-
-        if denoising is not None:
-            p.denoising_strength = float(denoising)
-        result = p.sampler.sample_img2img(
-            p, region_latent, noise, p.hr_c, p.hr_uc,
-            steps=p.hr_second_pass_steps or p.steps,
-            image_conditioning=image_cond,
-        )
-        if tuple(result.shape) != tuple(region_latent.shape):
-            raise RuntimeError(f"Sampler output shape {tuple(result.shape)} != tile shape {tuple(region_latent.shape)}")
-        if not torch.isfinite(result).all().item():
-            raise RuntimeError("Non-finite values in tile output")
-        return result
-    finally:
-        p.rng = original_rng
-        p.denoising_strength = original_denoise
-
-
-def tiled_second_pass(p, latents, image_conditioning, seeds, subseeds, config):
-    if latents.ndim not in (4, 5):
-        raise ValueError(f"Invalid latent dimensions: {tuple(latents.shape)}")
-    batch, *_, h, w = latents.shape
-    if len(seeds) != batch:
-        raise ValueError(f"Seed count {len(seeds)} != batch {batch}")
-    if config.tile_pad >= config.tile_core:
-        raise ValueError("Tile padding must be smaller than core")
-
-    regions = list(grid_regions(h, w, config.tile_core, config.tile_pad))
-    say(f"Tiled pass: {h}x{w} latent, {len(regions)} tiles, "
-        f"core={config.tile_core}, pad={config.tile_pad}, shape={tuple(latents.shape)}")
-    p.extra_generation_params["Anima Hires Fix Tile Core"] = config.tile_core
-    p.extra_generation_params["Anima Hires Fix Tile Padding"] = config.tile_pad
-    p.extra_generation_params["Anima Hires Fix Tiles"] = len(regions)
-
-    # Preserve original latent on CPU for interruption and avoid an additional
-    # full-sized copy on the GPU. Work in fp32 CPU accumulators.
-    original = latents.to(device=devices.cpu)
-    out = torch.zeros(original.shape, dtype=torch.float32, device=devices.cpu)
-    weights = torch.zeros((1,) * (original.ndim - 2) + (h, w),
-                          dtype=torch.float32, device=devices.cpu)
-
-    # Optional shared initial noise field. Spatial overlap receives identical
-    # noise across tiles, though later stochastic steps remain per-tile.
-    shared_noise = None
-    if config.shared_initial_noise:
-        field_rng = rng.ImageRNG(latents.shape[1:], list(seeds),
-                                 subseeds=list(subseeds) if subseeds is not None else None,
-                                 subseed_strength=p.subseed_strength)
-        shared_noise = field_rng.next().to(device=devices.cpu)
-        if tuple(shared_noise.shape) != tuple(original.shape):
-            raise RuntimeError("Shared initial noise does not match full latent shape")
-        p.extra_generation_params["Anima Hires Fix Shared Noise"] = True
-
-    for i, region in enumerate(regions, 1):
-        if _check_interrupt():
-            say("Generation interrupted during tiled pass")
-            return original
-        say(f"Tile {i}/{len(regions)}: [{region.y0}:{region.y1}, {region.x0}:{region.x1}]")
-        tile_lat = slice_roi(original, region).to(device=shared.device)
-        tile_cond = crop_conditioning(image_conditioning, region, h, w)
-        tile_noise = (slice_roi(shared_noise, region).contiguous()
-                      if shared_noise is not None else None)
-        tile_out = _sample_region(p, tile_lat, tile_cond, seeds, subseeds, i,
-                                  initial_noise=tile_noise)
-        tile_out = tile_out.to(device=devices.cpu)
-        accumulate(out, weights, tile_out, region, region_weight(region, h, w))
-        del tile_lat, tile_out
-        devices.torch_gc()
-
-    result = out / weights.clamp_min(1e-8)
-    del out, weights
-    if config.repair_seams and len(regions) > 1 and not _check_interrupt():
-        result = _repair_seams(p, result, image_conditioning,
-                               seeds, subseeds, config)
-    return result.to(dtype=original.dtype)
-
-
 def synchronized_second_pass(p, latents, image_conditioning, seeds, subseeds, config):
     """One global img2img sampler with native per-denoiser-step tile fusion.
 
@@ -226,6 +135,8 @@ def synchronized_second_pass(p, latents, image_conditioning, seeds, subseeds, co
     Its UNet-function wrapper tiles the model evaluation *inside* the sampler
     loop; it does not run independently completed img2img processes.
     """
+    if config.mode not in SYNC_MODES:
+        raise ValueError(f"Unsupported Anima Hires Fix mode: {config.mode}")
     if latents.ndim not in (4, 5) or (latents.ndim == 5 and latents.shape[2] != 1):
         raise ValueError("Synchronized mode supports NCHW and singleton-frame NCTHW only")
     if len(seeds) != latents.shape[0]:
@@ -235,11 +146,14 @@ def synchronized_second_pass(p, latents, image_conditioning, seeds, subseeds, co
     if not hasattr(p.sampler, "model_wrap_cfg"):
         raise RuntimeError("Synchronized mode requires a Forge K-diffusion-compatible sampler")
 
+    regional = prepare_conditioning(p, latents, config, say) if config.region_enabled else None
+
     # One full-frame noise field + one sampler invocation means ER SDE, Euler a,
     # etc. continue requesting *full-sized* stochastic noise from p.rng.
     noise = p.rng.next()
     if tuple(noise.shape) != tuple(latents.shape):
         raise RuntimeError(f"Full latent noise {tuple(noise.shape)} != {tuple(latents.shape)}")
+    noise = _guided(p, noise, latents, config)
     if p.scripts is not None:
         p.scripts.process_before_every_sampling(
             p=p, x=latents, noise=noise, c=p.hr_c, uc=p.hr_uc
@@ -257,12 +171,16 @@ def synchronized_second_pass(p, latents, image_conditioning, seeds, subseeds, co
     except ImportError as exc:
         raise RuntimeError(
             "Forge Neo's bundled MultiDiffusion library is missing. "
-            "Use Independent tiles mode or update the Forge Neo installation."
+            "Update the Forge Neo installation."
         ) from exc
     from modules import processing
     factor = int(processing.opt_f)
-    tile_width = (config.tile_core + 2 * config.tile_pad) * factor
-    overlap = 2 * config.tile_pad * factor
+    if config.adaptive_tiling:
+        plan = tile_plan(*latents.shape[-2:], config.tile_core, config.tile_pad, True)
+        tile_width, tile_height, overlap = plan.width * factor, plan.height * factor, plan.overlap * factor
+    else:
+        tile_width = tile_height = (config.tile_core + 2 * config.tile_pad) * factor
+        overlap = 2 * config.tile_pad * factor
     method = ("Mixture of Diffusers" if config.mode == "Synchronized (Mixture of Diffusers)"
               else "MultiDiffusion")
 
@@ -270,18 +188,39 @@ def synchronized_second_pass(p, latents, image_conditioning, seeds, subseeds, co
     if getattr(unet, "model_options", {}).get("tiled_diffusion"):
         raise RuntimeError("Another tiled diffusion wrapper is already active; disable it first")
 
+    if regional is not None:
+        options = getattr(unet, "model_options", {})
+        if options.get("model_function_wrapper") or options.get("conditioning_modifiers"):
+            raise RuntimeError("Disable other model or conditioning wrappers for Tile Region Prompting")
+        if getattr(unet, "controlnet_linked_list", None) is not None:
+            raise RuntimeError("Disable ControlNet for Tile Region Prompting")
+        from backend.args import dynamic_args
+        if getattr(dynamic_args, "ACTIVE_LLLITE_DIT", None):
+            raise RuntimeError("Disable LLLite for Tile Region Prompting")
+
     p.extra_generation_params["Anima Hires Fix Synced Method"] = method
-    p.extra_generation_params["Anima Hires Fix Synced Tile Size"] = tile_width
+    p.extra_generation_params["Anima Hires Fix Synced Tile Size"] = tile_width if not config.adaptive_tiling else f"{tile_width}x{tile_height}"
+    if config.adaptive_tiling:
+        p.extra_generation_params["Anima Hires Fix Adaptive Tiling"] = True
+        p.extra_generation_params["Anima Hires Fix Synced Tile Count"] = len(plan.windows)
     p.extra_generation_params["Anima Hires Fix Synced Overlap"] = overlap
     say(f"Synchronized: {method}; {tuple(latents.shape)}; "
-        f"tile={tile_width}px overlap={overlap}px, single full-frame sampler")
+        f"tile={tile_width}x{tile_height}px overlap={overlap}px, single full-frame sampler")
     try:
         # Importantly, this happens AFTER process_before_every_sampling hooks,
         # so standard ControlNet/LLLite patches can be applied first.
         p.sd_model.forge_objects.unet = TiledDiffusion.apply(
             p.sd_model.forge_objects.unet,
-            method, tile_width, tile_width, overlap, 1
+            method, tile_width, tile_height, overlap, 1
         )
+        if config.adaptive_tiling and method == "Mixture of Diffusers":
+            configure_adaptive_weights(p.sd_model.forge_objects.unet.model_options.get("model_function_wrapper"))
+        if regional is not None:
+            patched = p.sd_model.forge_objects.unet
+            native = patched.model_options.get("model_function_wrapper")
+            windows, conds, baseline = regional
+            patched.set_model_unet_function_wrapper(
+                RegionalWrapper(native, windows, conds, baseline, latents.shape[-2:]))
         result = p.sampler.sample_img2img(
             p, latents.to(device=shared.device), noise.to(device=shared.device),
             p.hr_c, p.hr_uc,
@@ -296,34 +235,6 @@ def synchronized_second_pass(p, latents, image_conditioning, seeds, subseeds, co
     finally:
         # Even when the sampler aborts, don't leave an active tiled model patch.
         p.sd_model.forge_objects.unet = unet
-
-
-def _repair_seams(p, samples, image_conditioning, seeds, subseeds, config):
-    h, w = samples.shape[-2:]
-    strips = list(seam_regions(h, w, config.tile_core,
-                               config.seam_half, config.tile_pad))
-    if not strips:
-        return samples
-    strength = max(0.05, min(1.0, float(p.denoising_strength) * config.repair_strength))
-    say(f"Seam repair: {len(strips)} bounded patches, denoise={strength:.3f}")
-    p.extra_generation_params["Anima Hires Fix Seam Repair"] = strength
-    for index, (region, orientation, boundary) in enumerate(strips, 1):
-        if _check_interrupt():
-            say("Seam repair interrupted")
-            break
-        patch = slice_roi(samples, region).to(device=shared.device)
-        ic = crop_conditioning(image_conditioning, region, h, w)
-        repaired = _sample_region(p, patch, ic, seeds, subseeds, 100000 + index,
-                                  denoising=strength).to(device=devices.cpu,
-                                                         dtype=torch.float32)
-        blend = seam_blend_weights(region, orientation, boundary,
-                                   config.seam_half)
-        blend = blend.reshape((1,) * (samples.ndim - 2) + tuple(blend.shape))
-        source = slice_roi(samples, region)
-        source.mul_(1 - blend).add_(repaired * blend)
-        del patch, repaired
-        devices.torch_gc()
-    return samples
 
 
 def _set_hires_shift(p):
@@ -349,6 +260,8 @@ def replacement_sample_hr_pass(p, samples, decoded_samples,
     if _check_interrupt():
         return samples
 
+    if config.mode not in SYNC_MODES:
+        raise ValueError(f"Unsupported Anima Hires Fix mode: {config.mode}")
     p.is_hr_pass = True
     try:
         devices.torch_gc()
@@ -369,8 +282,17 @@ def replacement_sample_hr_pass(p, samples, decoded_samples,
         p.extra_generation_params["Hires CFG Scale"] = p.hr_cfg
         p.extra_generation_params["Hires prompt"] = p.get_hr_prompt
         p.extra_generation_params["Hires negative prompt"] = p.get_hr_negative_prompt
-        p.extra_generation_params["Anima Hires Fix"] = "v0.2.1"
+        p.extra_generation_params["Anima Hires Fix"] = "v0.3.0"
         p.extra_generation_params["Anima Hires Fix Mode"] = config.mode
+
+        if config.noise_mode != "Standard":
+            p.extra_generation_params.update({
+                "Anima Noise Mode": config.noise_mode,
+                "Anima Noise Correlation": config.noise_correlation,
+                "Anima Noise Scale": config.noise_scale,
+                "Anima Noise Normalize": config.noise_normalize,
+                "Anima Noise Compensate": config.noise_compensate,
+            })
 
         target_w, target_h = int(p.hr_upscale_to_x), int(p.hr_upscale_to_y)
         p.sampler = sd_samplers.create_sampler(p.hr_sampler_name or p.sampler_name, p.sd_model)
@@ -434,8 +356,7 @@ def replacement_sample_hr_pass(p, samples, decoded_samples,
 
         shared.state.nextjob()
         samples = _crop_spatial(samples, p.truncate_y, p.truncate_x)
-        # Standard per-request RNG remains available to other scripts. Tiled
-        # noise itself uses separate, batch-aware seeded generators.
+        # One seeded full-image RNG is shared by the synchronized sampler.
         p.rng = rng.ImageRNG(samples.shape[1:], p.seeds,
                              subseeds=p.subseeds,
                              subseed_strength=p.subseed_strength,
@@ -453,16 +374,8 @@ def replacement_sample_hr_pass(p, samples, decoded_samples,
         p.sd_model.forge_objects = p.sd_model.forge_objects_after_applying_lora.shallow_copy()
         apply_token_merging(p.sd_model, p.get_token_merging_ratio(for_hr=True))
 
-        if config.mode.startswith("Synchronized ("):
-            if config.repair_seams:
-                say("Seam repair is only applied in Independent mode; skipping for synchronized mode")
-            samples = synchronized_second_pass(
-                p, samples, image_conditioning, seeds, subseeds, config)
-        elif config.mode == "Independent tiles":
-            samples = tiled_second_pass(p, samples, image_conditioning,
-                                        seeds, subseeds, config)
-        else:
-            raise ValueError(f"Unsupported Anima Hires Fix mode: {config.mode}")
+        samples = synchronized_second_pass(
+            p, samples, image_conditioning, seeds, subseeds, config)
         devices.torch_gc()
         return processing.decode_latent_batch(
             p.sd_model, samples, target_device=devices.cpu, check_for_nans=True)

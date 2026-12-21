@@ -1,0 +1,11 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+.anima-hires-mode-description p {
+    font-size: 0.875rem !important;
+    color: var(--body-text-color-subdued, var(--body-text-color, inherit)) !important;
+    line-height: 1.4;
+}
+.anima-hires-mode-description p strong {
+    font-size: var(--body-text-size, 1rem) !important;
+    color: var(--body-text-color, inherit) !important;
+    font-weight: 700;
+}

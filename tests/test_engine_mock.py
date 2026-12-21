@@ -55,25 +55,8 @@ def test_pixel_second_pass_mock(monkeypatch):
             return torch.arange(int(np.prod(shape)), dtype=torch.float32).reshape(shape)
 
     fake["rng"].ImageRNG = FakeRNG
-    calls = []
     recorded_noise = []
 
-    class FakeSampler:
-        def sample_img2img(self, p, x, noise, c, uc, *, steps, image_conditioning):
-            # Reproduce ER SDE's secondary stochastic-noise path via Forge's
-            # TorchHijack(p).randn_like(x), which pulls noise from `p.rng`.
-            from_p_rng = p.rng.next()
-            assert tuple(from_p_rng.shape) == tuple(x.shape), (
-                f"Sampler stochastic noise {tuple(from_p_rng.shape)} "
-                f"does not fit tile {tuple(x.shape)}"
-            )
-            calls.append((tuple(x.shape), tuple(noise.shape), steps))
-            recorded_noise.append(noise.detach().cpu().clone())
-            if getattr(p, "_raise_on_sampling", False):
-                raise RuntimeError("simulated sampler error")
-            return x + from_p_rng * 0.0 + 0.1
-
-    fake["sd_samplers"].create_sampler = lambda *a: FakeSampler()
     fake["sd_samplers"].sample_to_image = lambda a, b, approximation: Image.new("RGB", (16, 16))
     fake["images"].save_image = lambda *a, **kw: None
 
@@ -89,7 +72,12 @@ def test_pixel_second_pass_mock(monkeypatch):
 
     p = FakeTxt()
     p._anima_hires_fix_options = engine.Options(True, "Auto (Anima filename)", 4, 1,
-                                               mode="Independent tiles")
+                                               mode="Synchronized (Mixture of Diffusers)")
+    p.enable_hr = True
+    # The former selector is no longer an activation gate.
+    assert engine._should_apply(p, engine.Options(enabled=True, selection="Auto (Anima filename)"))
+    p.enable_hr = False
+    assert not engine._should_apply(p, engine.Options(enabled=True))
     p.enable_hr = True
     p.sd_model_name = "Anima"
     class FakeModel:
@@ -136,49 +124,8 @@ def test_pixel_second_pass_mock(monkeypatch):
     p.is_hr_pass = False
 
     decoded = torch.rand(1, 3, 16, 16)
-    result = p.sample_hr_pass(None, decoded, [42], [17], 0.0, ["test"])
-    assert len(result) == 1
-    assert result[0].shape == (2, 6, 6)
-    assert len(calls) == 4  # 6x6 latent, 4x4 tile cores
-    assert all(shp == noise_shape for shp, noise_shape, _ in calls)
-    assert all(steps == 5 for _, _, steps in calls)
-    assert p.sampler is None and not p.is_hr_pass
-    assert p.extra_generation_params["Anima Hires Fix Tiles"] == 4
-    # The full-image RNG must be reinstalled after each tile, not left pointing
-    # at the final tile (whose size would cause other extensions to misbehave).
-    assert p.rng.shape == (2, 6, 6)
-
-    # Shared initial noise must be spatially aligned in overlapping tiles.
-    # It is intentionally an opt-in so legacy independent behavior is intact.
-    recorded_noise.clear()
-    p._anima_hires_fix_options = engine.Options(
-        True, "Auto (Anima filename)", 4, 1,
-        mode="Independent tiles", shared_initial_noise=True)
-    p.sample_hr_pass(None, decoded, [42], [17], 0, ["test"])
-    full_noise = torch.arange(1 * 2 * 6 * 6, dtype=torch.float32).reshape(1, 2, 6, 6)
-    assert len(recorded_noise) == 4
-    assert torch.equal(recorded_noise[0], full_noise[..., 0:5, 0:5])
-    assert torch.equal(recorded_noise[1], full_noise[..., 0:5, 3:6])
-
-    # Regression: 5D singleton-frame latents need correctly shaped stochastic
-    # sampler noise too.  Ensure the previous full-pass RNG survives sampling.
-    full_pass_rng = p.rng
-    p.sampler = FakeSampler()
-    p._raise_on_sampling = False
     five_d = torch.zeros(1, 2, 1, 3, 4)
-    assert engine._sample_region(p, five_d, None, [42], [17], 77).shape == five_d.shape
-    assert p.rng is full_pass_rng
-
-    # Regression: tile RNG and denoising strength must be restored on failure.
-    p._raise_on_sampling = True
-    with pytest.raises(RuntimeError, match="simulated sampler error"):
-        engine._sample_region(p, five_d, None, [42], [17], 78, denoising=0.15)
-    assert p.rng is full_pass_rng
-    assert p.denoising_strength == 0.7
-
-    # v0.2 regression: in synchronized mode the native Forge MultiDiffusion
-    # UNet wrapper must be installed for exactly one global img2img call;
-    # the RNG and stochastic sampler noise remain full-size.
+    # Both supported modes use one full-frame RNG and sampler invocation.
     seen = []
     unet = types.SimpleNamespace(model_options={})
     fake_copy = lambda: types.SimpleNamespace(unet=unet)
@@ -195,16 +142,17 @@ def test_pixel_second_pass_mock(monkeypatch):
         def apply(model, method, width, height, overlap, batch):
             seen.append(("apply", method, width, height, overlap, batch))
             assert model is unet
-            return types.SimpleNamespace(model_options={"tiled_diffusion": True})
+            return types.SimpleNamespace(model_options={"tiled_diffusion": True, "model_function_wrapper": types.SimpleNamespace(get_weight=lambda *_: None)})
 
     fake_tiled.TiledDiffusion = FakeTiledDiffusion
-    class FakeSamplerSynced(FakeSampler):
+    class FakeSamplerSynced:
         model_wrap_cfg = object()
 
         def sample_img2img(self, p, x, noise, c, uc, *, steps, image_conditioning):
             assert p.sd_model.forge_objects.unet.model_options["tiled_diffusion"]
             assert tuple(noise.shape) == tuple(x.shape)
             assert tuple(p.rng.next().shape) == tuple(x.shape)
+            recorded_noise.append(noise.detach().cpu().clone())
             seen.append(("sample", tuple(x.shape)))
             if getattr(p, "_raise_on_synced", False):
                 raise RuntimeError("synchronized sampler failure")
@@ -226,7 +174,6 @@ def test_pixel_second_pass_mock(monkeypatch):
     p._anima_hires_fix_options = engine.Options(
         True, "Auto (Anima filename)", 4, 1,
         mode="Synchronized (Mixture of Diffusers)")
-    p._raise_on_sampling = False
     p._raise_on_synced = False
     out = p.sample_hr_pass(None, decoded, [42], [17], 0, ["test"])
     assert len(out) == 1 and out[0].shape == (2, 6, 6)
@@ -235,6 +182,15 @@ def test_pixel_second_pass_mock(monkeypatch):
     assert p.scripts.before == 1 and p.scripts.sampling == 1
     assert p.sd_model.forge_objects.unet is unet
     assert not p.is_hr_pass and p.sampler is None
+    assert p.extra_generation_params["Anima Hires Fix"] == "v0.3.0"
+    assert p.rng.shape == (2, 6, 6)
+    assert torch.equal(recorded_noise[-1], p.rng.next())
+    assert not hasattr(engine, "tiled_second_pass")
+    assert not hasattr(engine, "_repair_seams")
+    assert not hasattr(engine.Options(), "repair_seams")
+    assert not hasattr(engine.Options(), "shared_initial_noise")
+    with pytest.raises(ValueError, match="Unsupported Anima Hires Fix mode"):
+        engine.synchronized_second_pass(p, five_d, None, [42], [17], engine.Options(mode="Independent tiles"))
 
     seen.clear()
     p._anima_hires_fix_options = engine.Options(
@@ -242,6 +198,60 @@ def test_pixel_second_pass_mock(monkeypatch):
         mode="Synchronized (MultiDiffusion)")
     p.sample_hr_pass(None, decoded, [42], [17], 0, ["test"])
     assert seen[0][1] == "MultiDiffusion"
+
+    baseline = recorded_noise[-1]
+    p._anima_hires_fix_options = engine.Options(
+        True, "Auto (Anima filename)", 4, 1,
+        mode="Synchronized (MultiDiffusion)", noise_mode="Image-correlated")
+    p.sample_hr_pass(None, decoded, [42], [17], 0, ["test"])
+    assert not torch.equal(recorded_noise[-1], baseline)
+    assert p.extra_generation_params["Anima Noise Mode"] == "Image-correlated"
+
+    seen.clear()
+    p._anima_hires_fix_options = engine.Options(
+        True, "", 4, 1, mode="Synchronized (Mixture of Diffusers)", adaptive_tiling=True)
+    p.sample_hr_pass(None, decoded, [42], [17], 0, ["test"])
+    assert seen == [("apply", "Mixture of Diffusers", 48, 48, 16, 1),
+                    ("sample", (1, 2, 6, 6))]
+    assert p.extra_generation_params["Anima Hires Fix Adaptive Tiling"] is True
+    assert p.extra_generation_params["Anima Hires Fix Synced Tile Count"] == 1
+
+    # Preview the same schedule slice as Forge; the denoise slider is not sigma.
+    fake["sd_samplers_common"].setup_img2img_steps = lambda p, steps: (7, 4)
+    p.sampler = FakeSamplerSynced()
+    p.sampler.model_wrap = types.SimpleNamespace(predictor=types.SimpleNamespace(prediction_type="const"))
+    schedule_calls = []
+    def schedule(proc, steps):
+        schedule_calls.append(steps)
+        return torch.tensor([1., .9, .75, .6, .5, .4, .2, 0.])
+    p.sampler.get_sigmas = schedule
+    cfg = engine.Options(noise_mode="Distribution-matched", noise_correlation=.3, noise_compensate=True)
+    assert engine._effective_correlation(p, cfg) == pytest.approx(.2)
+    assert schedule_calls == [7]
+    assert p.extra_generation_params["Anima Noise Start Sigma"] == .75
+    assert p.extra_generation_params["Anima Noise Compensation Status"] == "Applied"
+    p.sampler_noise_scheduler_override = lambda steps: pytest.fail("custom override called")
+    assert engine._effective_correlation(p, cfg) == .3
+    assert p.extra_generation_params["Anima Noise Compensation Status"] == "Skipped"
+    assert schedule_calls == [7]
+    p.sampler_noise_scheduler_override = None
+    assert engine._effective_correlation(p, engine.Options(noise_compensate=True)) == .15
+    assert schedule_calls == [7]
+
+    # Both synchronized modes get exactly one sampler call and the full RNG
+    # field. Validate the new paths against the actual helper on 5D inputs.
+    p.rng = FakeRNG(five_d.shape[1:], [42])
+    source = torch.randn_like(five_d)
+    for method in ("Mixture of Diffusers", "MultiDiffusion"):
+        for noise_mode in ("Distribution-matched", "Locally normalized", "Structural guidance"):
+            seen.clear()
+            cfg = engine.Options(noise_mode=noise_mode, noise_correlation=.5, mode=f"Synchronized ({method})")
+            baseline_5d = p.rng.next()
+            expected = engine.guide_noise(baseline_5d, source, noise_mode, .5)
+            engine.synchronized_second_pass(p, source, None, [42], [17], cfg)
+            assert torch.equal(recorded_noise[-1], expected)
+            assert seen == [("apply", method, 1280, 1280, 512, 1), ("sample", tuple(source.shape))]
+            assert p.sd_model.forge_objects.unet is unet
 
     # Failure cleanup leaves no active model patch or Hires flags behind.
     p._raise_on_synced = True
